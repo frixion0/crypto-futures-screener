@@ -780,10 +780,11 @@ function toggleAutoScroll() {
 // ============================
 const BASE_URL = 'https://fapi.binance.com';
 
-async function fetchJSON(url, retries = 3) {
+async function fetchJSON(url, retries = 3, signal = null) {
   for (let i = 0; i < retries; i++) {
+    if (signal && signal.aborted) throw new Error('Aborted');
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal });
       if (res.status === 429) {
         const wait = Math.pow(2, i) * 1000 + Math.random() * 500;
         log(`Rate limited, waiting ${Math.round(wait/1000)}s...`, 'warn');
@@ -793,6 +794,7 @@ async function fetchJSON(url, retries = 3) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.json();
     } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Aborted');
       if (i === retries - 1) throw e;
       await new Promise(r => setTimeout(r, 500));
     }
@@ -808,10 +810,14 @@ async function getAllFuturesSymbols() {
     .filter(s =>
       s.contractType === 'PERPETUAL' &&
       s.status === 'TRADING' &&
-      s.quoteAsset === 'USDT' &&
-      s.pairType !== null // exclude expired
+      s.quoteAsset === 'USDT'
     )
     .map(s => s.symbol);
+
+  if (symbols.length === 0) {
+    log('ERROR: No symbols found. API response may have changed.', 'error');
+    throw new Error('No trading symbols found');
+  }
 
   log(`Found ${symbols.length} USDT perpetual futures symbols`, 'success');
   return symbols;
@@ -868,23 +874,29 @@ function calculateSMA(values, period) {
 // ============================
 function detectSignal(symbol, klines) {
   // klines: array of arrays [openTime, open, high, low, close, volume, closeTime, ...]
-  // We need at least 15 + 1 = 16 candles for RSI(1) + SMA(14) with 1 extra for crossover
-  // Actually: RSI(1) needs 2 closes minimum. SMA(14) needs 14 RSI values.
-  // For crossover we need the previous SMA too, so 15 RSI values = 16 closes minimum.
-  // Let's get more for safety.
+  // We need at least 16 candles for RSI(1) + SMA(14) with 1 extra for crossover detection.
+  // 30 klines fetched provides plenty of buffer.
 
   if (klines.length < 20) return null;
 
   const now = Date.now();
-  const closes = klines.map(k => parseFloat(k[4])); // close prices
 
-  // Check that the last candle is CLOSED (closeTime < now)
+  // Remove the last candle if it's still forming (not yet closed)
+  let closedKlines = klines;
   const lastCandle = klines[klines.length - 1];
-  const closeTime = lastCandle[6];
-  if (closeTime >= now) {
-    // Last candle not yet closed, use the one before
-    return null;
+  if (lastCandle[6] >= now) {
+    // Last candle still forming — pop it and use the previous closed candle
+    closedKlines = klines.slice(0, -1);
   }
+
+  // Need at least 16 closed candles after removing forming candle
+  if (closedKlines.length < 16) return null;
+
+  const closes = closedKlines.map(k => parseFloat(k[4])); // close prices
+
+  // The latest closed candle is our signal candle
+  const signalCandle = closedKlines[closedKlines.length - 1];
+  const signalCloseTime = signalCandle[6];
 
   // Calculate RSI with period 1
   const rsiValues = calculateRSI(closes, 1);
@@ -912,8 +924,8 @@ function detectSignal(symbol, klines) {
 
   if (!signal) return null;
 
-  const price = parseFloat(lastCandle[4]);
-  const lastCloseTime = new Date(closeTime);
+  const price = parseFloat(signalCandle[4]);
+  const lastCloseTime = new Date(signalCloseTime);
 
   return {
     symbol,
@@ -923,6 +935,7 @@ function detectSignal(symbol, klines) {
     sma: currentSMA.toFixed(2),
     prevSma: prevSMA.toFixed(2),
     closeTime: lastCloseTime.toLocaleTimeString(),
+    closeTimestamp: signalCloseTime,
   };
 }
 
@@ -996,7 +1009,9 @@ async function startScan() {
         try {
           // Fetch 30 1-minute klines (enough for RSI(1) + SMA(14) + buffer)
           const klines = await fetchJSON(
-            `${BASE_URL}/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=30`
+            `${BASE_URL}/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=30`,
+            3,
+            abortController.signal
           );
 
           const signal = detectSignal(symbol, klines);
@@ -1007,7 +1022,8 @@ async function startScan() {
             return signal;
           }
         } catch (e) {
-          // Skip failed symbols
+          if (e.message === 'Aborted') throw e;
+          // Skip failed symbols silently
         }
         return null;
       });
@@ -1163,7 +1179,7 @@ function filterSignals(filter, btn) {
   updateTable();
 }
 
-// Simple table sort (not stable but fine for our use)
+// Simple table sort
 let sortDir = {};
 function sortTable(col) {
   sortDir[col] = !sortDir[col];
@@ -1172,15 +1188,15 @@ function sortTable(col) {
   allSignals.sort((a, b) => {
     let va, vb;
     switch(col) {
-      case 0: return dir; // index - ignore
+      case 0: return 0; // # column - no sort
       case 1: va = a.symbol; vb = b.symbol; return va.localeCompare(vb) * dir;
       case 2: va = a.signal; vb = b.signal; return va.localeCompare(vb) * dir;
       case 3: va = a.price; vb = b.price; return (va - vb) * dir;
       case 4: va = parseFloat(a.rsi); vb = parseFloat(b.rsi); return (va - vb) * dir;
       case 5: va = parseFloat(a.sma); vb = parseFloat(b.sma); return (va - vb) * dir;
       case 6: va = parseFloat(a.prevSma); vb = parseFloat(b.prevSma); return (va - vb) * dir;
-      case 7: return dir; // time - ignore
-      case 8: va = a.change24h; vb = b.change24h; return (va - vb) * dir;
+      case 7: va = a.closeTimestamp || 0; vb = b.closeTimestamp || 0; return (va - vb) * dir;
+      case 8: va = a.change24h || 0; vb = b.change24h || 0; return (va - vb) * dir;
       default: return 0;
     }
   });
